@@ -12,6 +12,7 @@ import (
 	"github.com/onsi/gomega"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/client-go/kubernetes/fake"
 )
 
@@ -59,6 +60,16 @@ var _ = ginkgo.Describe("Manager", func() {
 	})
 
 	ginkgo.Context("generateConfig", func() {
+		ginkgo.DescribeTable("should enable the native Prometheus endpoint",
+			func(protocol Protocol) {
+				config, err := manager.generateConfig("s3://my-bucket/data", protocol, nil, nil)
+				gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				gomega.Expect(config).To(gomega.ContainSubstring(fmt.Sprintf("[prometheus]\naddresses = [\"0.0.0.0:%d\"]\n", MetricsPort)))
+			},
+			ginkgo.Entry("NFS", ProtocolNFS),
+			ginkgo.Entry("9P", ProtocolNinep),
+		)
+
 		ginkgo.It("should generate valid config with defaults for NFS", func() {
 			config, err := manager.generateConfig("s3://my-bucket/data", ProtocolNFS, nil, nil)
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
@@ -219,6 +230,21 @@ var _ = ginkgo.Describe("Manager", func() {
 	})
 
 	ginkgo.Context("buildDeployment", func() {
+		ginkgo.DescribeTable("should expose a named metrics port without changing protocol ports or probes",
+			func(protocol Protocol, portName string, port int32) {
+				deployment := manager.buildDeployment("zerofs-pvc-12345", "pvc-12345", "zerofs-config-pvc-12345", protocol, "", 0)
+				container := deployment.Spec.Template.Spec.Containers[0]
+				gomega.Expect(container.Ports).To(gomega.ConsistOf(
+					corev1.ContainerPort{Name: portName, ContainerPort: port, Protocol: corev1.ProtocolTCP},
+					corev1.ContainerPort{Name: "metrics", ContainerPort: MetricsPort, Protocol: corev1.ProtocolTCP},
+				))
+				gomega.Expect(container.ReadinessProbe.TCPSocket.Port).To(gomega.Equal(intstr.FromInt(int(port))))
+				gomega.Expect(container.LivenessProbe.TCPSocket.Port).To(gomega.Equal(intstr.FromInt(int(port))))
+			},
+			ginkgo.Entry("NFS", ProtocolNFS, "nfs", int32(NFSPort)),
+			ginkgo.Entry("9P", ProtocolNinep, "ninep", int32(NinepPort)),
+		)
+
 		ginkgo.It("should build a valid deployment for NFS", func() {
 			deployment := manager.buildDeployment("zerofs-pvc-12345", "pvc-12345", "zerofs-config-pvc-12345", ProtocolNFS, "", 1024*1024*1024)
 
@@ -230,7 +256,7 @@ var _ = ginkgo.Describe("Manager", func() {
 			container := deployment.Spec.Template.Spec.Containers[0]
 			gomega.Expect(container.Name).To(gomega.Equal("zerofs"))
 			gomega.Expect(container.Image).To(gomega.Equal("ghcr.io/barre/zerofs:2.3.7"))
-			gomega.Expect(container.Ports).To(gomega.HaveLen(1))
+			gomega.Expect(container.Ports).To(gomega.HaveLen(2))
 		})
 
 		ginkgo.It("should build a valid deployment for 9P", func() {
@@ -297,13 +323,28 @@ var _ = ginkgo.Describe("Manager", func() {
 	})
 
 	ginkgo.Context("buildService", func() {
+		ginkgo.DescribeTable("should expose metrics through the internal service",
+			func(protocol Protocol) {
+				service := manager.buildService("zerofs-pvc-12345", "pvc-12345", protocol)
+				gomega.Expect(service.Spec.Type).To(gomega.Equal(corev1.ServiceTypeClusterIP))
+				gomega.Expect(service.Spec.Ports).To(gomega.ContainElement(corev1.ServicePort{
+					Name:       "metrics",
+					Port:       MetricsPort,
+					TargetPort: intstr.FromString("metrics"),
+					Protocol:   corev1.ProtocolTCP,
+				}))
+			},
+			ginkgo.Entry("NFS", ProtocolNFS),
+			ginkgo.Entry("9P", ProtocolNinep),
+		)
+
 		ginkgo.It("should build a valid service for NFS", func() {
 			service := manager.buildService("zerofs-pvc-12345", "pvc-12345", ProtocolNFS)
 
 			gomega.Expect(service.Name).To(gomega.Equal("zerofs-pvc-12345"))
 			gomega.Expect(service.Namespace).To(gomega.Equal("default"))
 			gomega.Expect(service.Spec.Type).To(gomega.Equal(corev1.ServiceTypeClusterIP))
-			gomega.Expect(service.Spec.Ports).To(gomega.HaveLen(3))
+			gomega.Expect(service.Spec.Ports).To(gomega.HaveLen(4))
 		})
 
 		ginkgo.It("should expose NFS and health ports", func() {

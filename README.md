@@ -119,6 +119,13 @@ network. The address fix does not change workload/server placement.
 
 Credentials must come from a Secret (raw keys in parameters are ignored).
 
+## Monitoring
+
+Newly provisioned ZeroFS volume servers expose native Prometheus metrics at
+`/metrics` on port `9091`, through both the Pod and its internal ClusterIP Service.
+See [Monitoring](docs/monitoring.md) for scrape configuration, existing-volume
+upgrade considerations, and the metrics available from the CSI driver and sidecars.
+
 ## Testing
 
 ```bash
