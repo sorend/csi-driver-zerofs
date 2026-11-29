@@ -22,6 +22,7 @@ const (
 	NinepPort      = 5564
 	RPCPort        = 7000
 	HealthPort     = 8080
+	MetricsPort    = 9091
 	ConfigVolume   = "zerofs-config"
 	DataVolume     = "zerofs-data"
 	ConfigPath     = "/etc/zerofs"
@@ -477,7 +478,10 @@ disk_size_gb = %s
 [storage]
 url = "%s"
 encryption_password = "%s"
-%s%s`, cacheDir, cacheSizeGB, storageURL, encryptionPassword, awsSection, serverSection)
+%s%s
+[prometheus]
+addresses = ["0.0.0.0:%d"]
+`, cacheDir, cacheSizeGB, storageURL, encryptionPassword, awsSection, serverSection, MetricsPort)
 
 	return config, nil
 }
@@ -514,6 +518,11 @@ func (m *Manager) buildDeployment(name, volumeID, secretName string, protocol Pr
 					{
 						Name:          portName,
 						ContainerPort: containerPort,
+						Protocol:      corev1.ProtocolTCP,
+					},
+					{
+						Name:          "metrics",
+						ContainerPort: MetricsPort,
 						Protocol:      corev1.ProtocolTCP,
 					},
 				},
@@ -649,6 +658,12 @@ func (m *Manager) buildService(name, volumeID string, protocol Protocol) *corev1
 					Name:       "health",
 					Port:       HealthPort,
 					TargetPort: intstr.FromInt(HealthPort),
+					Protocol:   corev1.ProtocolTCP,
+				},
+				{
+					Name:       "metrics",
+					Port:       MetricsPort,
+					TargetPort: intstr.FromString("metrics"),
 					Protocol:   corev1.ProtocolTCP,
 				},
 			},
