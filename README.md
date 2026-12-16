@@ -119,6 +119,27 @@ network. The address fix does not change workload/server placement.
 
 Credentials must come from a Secret (raw keys in parameters are ignored).
 
+### Config overlays and environment
+
+Parameters with a `zerofs.` prefix are overlaid on the generated `zerofs.toml`
+by dotted path, and parameters with an `env.` prefix become environment
+variables on the ZeroFS server pod:
+
+```yaml
+parameters:
+  zerofs.aws.disable_bulk_delete: "true"   # [aws] disable_bulk_delete = "true"
+  zerofs.lsm.max_concurrent_compactions: "4" # [lsm] max_concurrent_compactions = 4
+  env.RUST_LOG: "warn"                     # RUST_LOG=warn
+```
+
+- Overlays can add new keys or tables and replace generated ones.
+- Integer and float values become TOML numbers; everything else, including
+  `true`/`false`, is a string. Keys the generated config already defines as
+  strings (such as `aws.allow_http`) stay strings.
+- Malformed keys are rejected with `InvalidArgument` when the volume is created.
+- Overlays and env vars apply when a volume is provisioned; changing a
+  StorageClass does not update existing volumes.
+
 ## Monitoring
 
 Newly provisioned ZeroFS volume servers expose native Prometheus metrics at

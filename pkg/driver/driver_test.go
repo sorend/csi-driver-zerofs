@@ -266,6 +266,32 @@ var _ = ginkgo.Describe("ControllerServer", func() {
 			gomega.Expect(st.Code()).To(gomega.Equal(codes.InvalidArgument))
 		})
 
+		ginkgo.It("should reject invalid zerofs.* and env.* parameters", func() {
+			for _, key := range []string{"zerofs.aws..x", "env.1BAD"} {
+				_, err := cs.CreateVolume(context.Background(), &csi.CreateVolumeRequest{
+					Name: "test-volume-bad-override",
+					Parameters: map[string]string{
+						"storageUrl":    "s3://base-bucket/data",
+						"awsSecretName": "aws-credentials",
+						key:             "x",
+					},
+					VolumeCapabilities: []*csi.VolumeCapability{
+						{
+							AccessType: &csi.VolumeCapability_Mount{
+								Mount: &csi.VolumeCapability_MountVolume{},
+							},
+							AccessMode: &csi.VolumeCapability_AccessMode{
+								Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER,
+							},
+						},
+					},
+				})
+				st, ok := status.FromError(err)
+				gomega.Expect(ok).To(gomega.BeTrue())
+				gomega.Expect(st.Code()).To(gomega.Equal(codes.InvalidArgument))
+			}
+		})
+
 		ginkgo.It("should use credentials from the referenced secret", func() {
 			fakeClient := fake.NewSimpleClientset()
 			cs.manager.SetClient(fakeClient)
