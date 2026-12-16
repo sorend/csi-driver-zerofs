@@ -8,6 +8,10 @@ on:
     branches:
       - main
 
+env:
+  # This workflow pulls public images; do not inherit runner registry credentials.
+  DOCKER_CONFIG: /tmp/zerofs-ci-docker
+
 jobs:
   build:
     runs-on: ubuntu-latest
