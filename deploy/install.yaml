@@ -217,6 +217,11 @@ spec:
             - "--endpoint=$(CSI_ENDPOINT)"
             - "--namespace=zerofs-csi"
             - "--zerofs-image=ghcr.io/barre/zerofs:2.3.7"
+            # Optional shared S3 mode (see README for matching StorageClasses).
+            # - "--s3-secret-name=zerofs-aws-credentials"
+            # - "--s3-endpoint=http://rustfs.zerofs-csi.svc.cluster.local:9000"
+            # - "--s3-region=us-east-1"
+            # - "--s3-allow-http"
           env:
             - name: CSI_ENDPOINT
               value: unix:///csi/csi.sock

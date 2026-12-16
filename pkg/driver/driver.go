@@ -34,6 +34,7 @@ type DriverOptions struct {
 	Kubeconfig  string
 	WorkDir     string
 	ZerofsImage string
+	SharedS3    zerofs.SharedS3
 }
 
 func NewDriver(options *DriverOptions) *Driver {

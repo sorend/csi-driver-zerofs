@@ -2,6 +2,9 @@ package driver
 
 import (
 	"context"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"testing"
 
 	"github.com/container-storage-interface/spec/lib/go/csi"
@@ -18,6 +21,71 @@ import (
 func TestDriver(t *testing.T) {
 	gomega.RegisterFailHandler(ginkgo.Fail)
 	ginkgo.RunSpecs(t, "Driver Suite")
+}
+
+func TestSharedCreateVolume(t *testing.T) {
+	ctx := t.Context()
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, req *http.Request) {
+		switch req.Method {
+		case http.MethodHead:
+			if req.URL.Path != "/bucket/volumes/test-volume/zerofs.key" {
+				t.Errorf("unexpected S3 path: %s", req.URL.Path)
+			}
+			w.WriteHeader(http.StatusNotFound)
+		case http.MethodGet:
+			fmt.Fprint(w, `<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>`)
+		default:
+			t.Errorf("unexpected S3 method: %s", req.Method)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer backend.Close()
+	d := NewDriver(&DriverOptions{Namespace: "default", SharedS3: zerofs.SharedS3{
+		SecretName: "shared", Endpoint: backend.URL, Region: "us-east-1", AllowHTTP: true,
+	}})
+	client := fake.NewSimpleClientset(
+		&corev1.Secret{
+			ObjectMeta: metav1.ObjectMeta{Name: "shared", Namespace: "default"},
+			Data: map[string][]byte{
+				zerofs.DefaultAWSAccessKeyIDKey:     []byte("access"),
+				zerofs.DefaultAWSSecretAccessKeyKey: []byte("secret"),
+			},
+		},
+		&corev1.PersistentVolumeClaim{ObjectMeta: metav1.ObjectMeta{
+			Name: "claim", Namespace: "default",
+			Annotations: map[string]string{
+				zerofs.AnnotationStorageURL:  "s3://unapproved",
+				zerofs.AnnotationAWSEndpoint: "http://unapproved",
+			},
+		}},
+	)
+	d.GetManager().SetClient(client)
+	req := &csi.CreateVolumeRequest{
+		Name: "test-volume",
+		Parameters: map[string]string{
+			"storageUrl":                       "s3://bucket",
+			"csi.storage.k8s.io/pvc/name":      "claim",
+			"csi.storage.k8s.io/pvc/namespace": "default",
+		},
+		VolumeCapabilities: []*csi.VolumeCapability{{
+			AccessType: &csi.VolumeCapability_Mount{Mount: &csi.VolumeCapability_MountVolume{}},
+			AccessMode: &csi.VolumeCapability_AccessMode{Mode: csi.VolumeCapability_AccessMode_MULTI_NODE_MULTI_WRITER},
+		}},
+	}
+	resp, err := d.Cs.CreateVolume(ctx, req)
+	if err != nil || resp.GetVolume().GetVolumeId() != "test-volume" {
+		t.Fatalf("shared CreateVolume failed: %v", err)
+	}
+	if _, err := d.Cs.CreateVolume(ctx, req); err != nil {
+		t.Fatalf("idempotent shared CreateVolume failed: %v", err)
+	}
+	keys := client.CoreV1().Secrets("default")
+	if err := keys.Delete(ctx, d.GetManager().GetEncryptionSecretName(req.Name), metav1.DeleteOptions{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Cs.CreateVolume(ctx, req); status.Code(err) != codes.FailedPrecondition {
+		t.Fatalf("missing encryption Secret must fail a provisioning retry: %v", err)
+	}
 }
 
 var _ = ginkgo.Describe("Driver", func() {

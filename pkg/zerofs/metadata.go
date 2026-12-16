@@ -41,6 +41,8 @@ type VolumeMetadata struct {
 	NodeName      string
 	ServiceIP     string
 	ServerName    string
+	SharedConfig  bool
+	Deleting      bool
 }
 
 func (m *Manager) buildVolumeAnnotations(storageURL string, protocol Protocol, nodeName string, size int64, params map[string]string) map[string]string {
@@ -240,6 +242,8 @@ func volumeMetadataFromDeployment(deployment *appsv1.Deployment) VolumeMetadata 
 	if deployment == nil {
 		return record
 	}
+	record.SharedConfig = deployment.Labels[sharedConfigLabel] == sharedConfigMode
+	record.Deleting = deployment.Annotations[annotationDeleting] != ""
 
 	if protocol, ok := deployment.Labels[ProtocolLabel]; ok {
 		record.Protocol = Protocol(protocol)
