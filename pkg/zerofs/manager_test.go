@@ -10,6 +10,7 @@ import (
 	"github.com/aws/aws-sdk-go-v2/service/s3/types"
 	"github.com/onsi/ginkgo/v2"
 	"github.com/onsi/gomega"
+	toml "github.com/pelletier/go-toml/v2"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/intstr"
@@ -226,6 +227,107 @@ var _ = ginkgo.Describe("Manager", func() {
 			gomega.Expect(err).NotTo(gomega.HaveOccurred())
 			gomega.Expect(config).To(gomega.ContainSubstring("default-access-key"))
 			gomega.Expect(config).To(gomega.ContainSubstring("default-secret-key"))
+		})
+	})
+
+	ginkgo.Context("overrides", func() {
+		credsParams := func(extra map[string]string) map[string]string {
+			params := map[string]string{"awsSecretName": "aws-credentials"}
+			for k, v := range extra {
+				params[k] = v
+			}
+			return params
+		}
+
+		ginkgo.BeforeEach(func() {
+			manager.SetClient(fake.NewSimpleClientset(&corev1.Secret{
+				ObjectMeta: metav1.ObjectMeta{Name: "aws-credentials", Namespace: "default"},
+				Data: map[string][]byte{
+					"awsAccessKeyID":     []byte("ak"),
+					"awsSecretAccessKey": []byte("sk"),
+				},
+			}))
+		})
+
+		ginkgo.It("should overlay new keys and tables onto the generated config", func() {
+			params := credsParams(map[string]string{
+				"zerofs.aws.disable_bulk_delete":        "true",
+				"zerofs.lsm.max_concurrent_compactions": "4",
+				"zerofs.cache.ratio":                    "0.5",
+			})
+			config, err := manager.generateConfigWithContext(context.Background(), "s3://my-bucket/data", ProtocolNFS, params, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			var doc map[string]map[string]any
+			gomega.Expect(toml.Unmarshal([]byte(config), &doc)).To(gomega.Succeed())
+			gomega.Expect(doc["aws"]).To(gomega.HaveKeyWithValue("disable_bulk_delete", "true"))
+			gomega.Expect(doc["aws"]).To(gomega.HaveKeyWithValue("access_key_id", "ak"))
+			gomega.Expect(doc["lsm"]).To(gomega.HaveKeyWithValue("max_concurrent_compactions", int64(4)))
+			gomega.Expect(doc["cache"]).To(gomega.HaveKeyWithValue("ratio", 0.5))
+			gomega.Expect(doc["servers"]).To(gomega.HaveKey("nfs"))
+		})
+
+		ginkgo.It("should replace base keys and keep their string type", func() {
+			params := credsParams(map[string]string{
+				"zerofs.aws.allow_http":     "false",
+				"zerofs.cache.dir":          "/other",
+				"zerofs.cache.disk_size_gb": "7",
+			})
+			config, err := manager.generateConfigWithContext(context.Background(), "s3://my-bucket/data", ProtocolNFS, params, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			var doc map[string]map[string]any
+			gomega.Expect(toml.Unmarshal([]byte(config), &doc)).To(gomega.Succeed())
+			gomega.Expect(doc["aws"]).To(gomega.HaveKeyWithValue("allow_http", "false"))
+			gomega.Expect(doc["cache"]).To(gomega.HaveKeyWithValue("dir", "/other"))
+			gomega.Expect(doc["cache"]).To(gomega.HaveKeyWithValue("disk_size_gb", int64(7)))
+		})
+
+		ginkgo.It("should leave the config untouched without overlays", func() {
+			params := credsParams(map[string]string{"env.RUST_LOG": "warn", "csi.storage.k8s.io/pvc/name": "x"})
+			config, err := manager.generateConfigWithContext(context.Background(), "s3://my-bucket/data", ProtocolNFS, params, nil)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(config).To(gomega.HavePrefix("[cache]\n"))
+			gomega.Expect(config).NotTo(gomega.ContainSubstring("RUST_LOG"))
+		})
+
+		ginkgo.It("should reject a path through a non-table value", func() {
+			params := credsParams(map[string]string{"zerofs.cache.dir.sub": "x"})
+			_, err := manager.generateConfigWithContext(context.Background(), "s3://my-bucket/data", ProtocolNFS, params, nil)
+			gomega.Expect(err).To(gomega.HaveOccurred())
+		})
+
+		ginkgo.DescribeTable("ValidateOverrides",
+			func(params map[string]string, valid bool) {
+				err := ValidateOverrides(params)
+				if valid {
+					gomega.Expect(err).NotTo(gomega.HaveOccurred())
+				} else {
+					gomega.Expect(err).To(gomega.HaveOccurred())
+				}
+			},
+			ginkgo.Entry("valid", map[string]string{"zerofs.aws.x_y-z": "1", "env.RUST_LOG": "warn"}, true),
+			ginkgo.Entry("empty toml path", map[string]string{"zerofs.": "1"}, false),
+			ginkgo.Entry("empty toml segment", map[string]string{"zerofs.aws..x": "1"}, false),
+			ginkgo.Entry("bad env name", map[string]string{"env.1BAD": "1"}, false),
+			ginkgo.Entry("empty env name", map[string]string{"env.": "1"}, false),
+		)
+
+		ginkgo.It("should set env vars sorted on the zerofs container", func() {
+			fakeClient := fake.NewSimpleClientset()
+			manager.SetClient(fakeClient)
+			_, _, err := manager.CreateZerofsDeployment(
+				context.Background(), "pvc-env-1", "s3://bucket/volumes/pvc-env-1",
+				ProtocolNFS, "", map[string]string{"env.RUST_LOG": "warn", "env.A_VAR": "1"}, map[string]string{}, 1024)
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+
+			deployment, err := fakeClient.AppsV1().Deployments("default").Get(
+				context.Background(), manager.GetDeploymentName("pvc-env-1"), metav1.GetOptions{})
+			gomega.Expect(err).NotTo(gomega.HaveOccurred())
+			gomega.Expect(deployment.Spec.Template.Spec.Containers[0].Env).To(gomega.Equal([]corev1.EnvVar{
+				{Name: "A_VAR", Value: "1"},
+				{Name: "RUST_LOG", Value: "warn"},
+			}))
 		})
 	})
 

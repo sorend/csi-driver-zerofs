@@ -1,4 +1,4 @@
-.PHONY: all build test clean docker-build docker-push install lint fmt vet release release-snapshot release-check render-manifests csi-sanity-install sanity-test e2e-test integration-test ninep-io-test
+.PHONY: all build test tidy clean docker-build docker-push install lint fmt vet release release-snapshot release-check render-manifests csi-sanity-install sanity-test e2e-test integration-test ninep-io-test
 
 REGISTRY ?= ghcr.io/sorend
 IMAGE_NAME ?= csi-driver-zerofs
@@ -72,6 +72,9 @@ fmt:
 vet:
 	go vet ./...
 
+tidy:
+	go mod tidy
+
 clean:
 	rm -rf bin/
 	rm -f coverage.out coverage.html
@@ -120,6 +123,7 @@ help:
 	@echo "  lint              - Run golangci-lint"
 	@echo "  fmt               - Format Go code"
 	@echo "  vet               - Run go vet"
+	@echo "  tidy              - Tidy go.mod and go.sum"
 	@echo "  clean             - Clean build artifacts"
 	@echo "  docker-build      - Build Docker image for current arch"
 	@echo "  docker-build-all  - Build multi-arch Docker images (amd64, arm64)"

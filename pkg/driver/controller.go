@@ -54,6 +54,10 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, status.Error(codes.InvalidArgument, "awsSecretName parameter is required")
 	}
 
+	if err := zerofs.ValidateOverrides(params); err != nil {
+		return nil, status.Error(codes.InvalidArgument, err.Error())
+	}
+
 	if !strings.HasSuffix(storageURL, "/") {
 		storageURL += "/"
 	}

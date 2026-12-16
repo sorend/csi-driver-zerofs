@@ -111,7 +111,12 @@ func (m *Manager) CreateZerofsDeployment(ctx context.Context, volumeID, storageU
 		return "", "", fmt.Errorf("failed to create secret: %w", err)
 	}
 
+	_, env, err := parseOverrides(params)
+	if err != nil {
+		return "", "", err
+	}
 	deployment := m.buildDeployment(deploymentName, volumeID, secretName, protocol, nodeName, size)
+	deployment.Spec.Template.Spec.Containers[0].Env = env
 	m.mergeMetadata(&deployment.ObjectMeta, deployment.Labels, metadataAnnotations)
 	if err := m.upsertDeployment(ctx, deployment); err != nil {
 		return "", "", fmt.Errorf("failed to create deployment: %w", err)
@@ -483,7 +488,11 @@ encryption_password = "%s"
 addresses = ["0.0.0.0:%d"]
 `, cacheDir, cacheSizeGB, storageURL, encryptionPassword, awsSection, serverSection, MetricsPort)
 
-	return config, nil
+	overlays, _, err := parseOverrides(params)
+	if err != nil {
+		return "", err
+	}
+	return applyConfigOverlays(config, overlays)
 }
 
 func (m *Manager) buildDeployment(name, volumeID, secretName string, protocol Protocol, nodeName string, size int64) *appsv1.Deployment {
