@@ -24,6 +24,12 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Set up GoReleaser
+        uses: goreleaser/goreleaser-action@v7
+        with:
+          version: v2.20.6
+          install-only: true
+
       - name: Validate GoReleaser config
         run: make release-check
 
