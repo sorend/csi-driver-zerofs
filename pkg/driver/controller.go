@@ -10,6 +10,7 @@ import (
 	"github.com/sorend/csi-driver-zerofs/pkg/zerofs"
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
+	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
 )
 
@@ -20,16 +21,15 @@ type ControllerServer struct {
 }
 
 func NewControllerServer(d *Driver) *ControllerServer {
+	manager := zerofs.NewManager(d.options.Namespace, d.options.WorkDir, d.options.ZerofsImage)
+	manager.SetSharedS3(d.options.SharedS3)
 	return &ControllerServer{
 		driver:  d,
-		manager: zerofs.NewManager(d.options.Namespace, d.options.WorkDir, d.options.ZerofsImage),
+		manager: manager,
 	}
 }
 
 func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVolumeRequest) (*csi.CreateVolumeResponse, error) {
-	klog.Infof("CreateVolume called with req: %+v", req)
-	klog.Infof("AccessibilityRequirements: %+v", req.GetAccessibilityRequirements())
-
 	if req.GetName() == "" {
 		return nil, status.Error(codes.InvalidArgument, "Volume name missing in request")
 	}
@@ -38,7 +38,14 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 	params := req.GetParameters()
 	secrets := req.GetSecrets()
 	params = mergeMapCopy(params)
-	cs.applyPVCOverrides(ctx, params)
+	existing, lookupErr := cs.manager.GetVolumeMetadata(ctx, volumeID)
+	shared := cs.driver.options.SharedS3.SecretName != ""
+	if existing != nil {
+		shared = existing.SharedConfig
+	}
+	if !shared || (existing != nil && params["awsSecretName"] != "") {
+		cs.applyPVCOverrides(ctx, params)
+	}
 
 	reqSize := int64(0)
 	if req.GetCapacityRange() != nil {
@@ -50,7 +57,11 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, status.Error(codes.InvalidArgument, "storageUrl parameter is required")
 	}
 
-	if params["awsSecretName"] == "" {
+	if shared && existing == nil {
+		if err := zerofs.ValidateSharedParams(params, secrets); err != nil {
+			return nil, status.Error(codes.InvalidArgument, err.Error())
+		}
+	} else if !shared && params["awsSecretName"] == "" {
 		return nil, status.Error(codes.InvalidArgument, "awsSecretName parameter is required")
 	}
 
@@ -79,7 +90,10 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		return nil, status.Error(codes.InvalidArgument, err.Error())
 	}
 
-	if existing, err := cs.manager.GetVolumeMetadata(ctx, volumeID); err == nil {
+	if existing != nil {
+		if existing.Deleting {
+			return nil, status.Errorf(codes.Aborted, "volume %s is being deleted", volumeID)
+		}
 		if existing.StorageURL != "" && existing.StorageURL != storageURL {
 			return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with different storage URL", volumeID)
 		}
@@ -88,6 +102,11 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 		}
 		if existing.CapacityBytes > 0 && reqSize > existing.CapacityBytes {
 			return nil, status.Errorf(codes.AlreadyExists, "volume %s already exists with smaller capacity", volumeID)
+		}
+		if existing.SharedConfig {
+			if err := cs.manager.CheckVolumePassword(ctx, volumeID); err != nil {
+				return nil, status.Error(codes.FailedPrecondition, err.Error())
+			}
 		}
 
 		port := zerofs.NFSPort
@@ -112,6 +131,9 @@ func (cs *ControllerServer) CreateVolume(ctx context.Context, req *csi.CreateVol
 				VolumeContext: volumeContext,
 			},
 		}, nil
+	}
+	if lookupErr != nil && !errors.IsNotFound(lookupErr) {
+		return nil, status.Errorf(codes.Internal, "failed to look up existing volume: %v", lookupErr)
 	}
 
 	var nodeName string
@@ -219,8 +241,6 @@ func mergeMapCopy(input map[string]string) map[string]string {
 }
 
 func (cs *ControllerServer) DeleteVolume(ctx context.Context, req *csi.DeleteVolumeRequest) (*csi.DeleteVolumeResponse, error) {
-	klog.V(4).Infof("DeleteVolume called with req: %+v", req)
-
 	volumeID := req.GetVolumeId()
 	if volumeID == "" {
 		return nil, status.Error(codes.InvalidArgument, "Volume ID missing in request")

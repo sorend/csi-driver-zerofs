@@ -3,6 +3,7 @@ package zerofs
 import (
 	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -13,6 +14,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/ptr"
 )
@@ -45,6 +47,7 @@ type Manager struct {
 	workDir     string
 	zerofsImage string
 	k8sClient   kubernetes.Interface
+	sharedS3    SharedS3
 	// newS3ClientFn constructs an S3 API client from the given config.
 	// It is a field so tests can inject a mock without a real S3 endpoint.
 	newS3ClientFn func(cfg S3ClientConfig) s3API
@@ -77,9 +80,11 @@ func (m *Manager) GetSecretName(volumeID string) string {
 
 func (m *Manager) CreateZerofsDeployment(ctx context.Context, volumeID, storageURL string, protocol Protocol, nodeName string, params, secrets map[string]string, size int64) (string, string, error) {
 	klog.V(4).Infof("Creating ZeroFS deployment for volume %s with protocol %s", volumeID, protocol)
+	if m.sharedS3.SecretName != "" {
+		return m.createSharedDeployment(ctx, volumeID, storageURL, protocol, nodeName, params, size)
+	}
 
 	deploymentName := m.GetDeploymentName(volumeID)
-	serviceName := m.GetServiceName(volumeID)
 	secretName := m.GetSecretName(volumeID)
 
 	configData, err := m.generateConfigWithContext(ctx, storageURL, protocol, params, secrets)
@@ -122,19 +127,9 @@ func (m *Manager) CreateZerofsDeployment(ctx context.Context, volumeID, storageU
 		return "", "", fmt.Errorf("failed to create deployment: %w", err)
 	}
 
-	// Create the Service; if it already exists (idempotent retry), fetch its ClusterIP instead.
-	// A nil svc would cause a panic below, so we must always have a valid object.
-	service := m.buildService(serviceName, volumeID, protocol)
-	svc, err := m.k8sClient.CoreV1().Services(m.namespace).Create(ctx, service, metav1.CreateOptions{})
+	svc, err := m.ensureService(ctx, volumeID, protocol)
 	if err != nil {
-		if !errors.IsAlreadyExists(err) {
-			return "", "", fmt.Errorf("failed to create service: %w", err)
-		}
-		// Service already exists — fetch it so we can read the ClusterIP.
-		svc, err = m.k8sClient.CoreV1().Services(m.namespace).Get(ctx, serviceName, metav1.GetOptions{})
-		if err != nil {
-			return "", "", fmt.Errorf("failed to get existing service: %w", err)
-		}
+		return "", "", err
 	}
 
 	var podIP string
@@ -153,6 +148,19 @@ func (m *Manager) CreateZerofsDeployment(ctx context.Context, volumeID, storageU
 
 	klog.V(4).Infof("Successfully created ZeroFS deployment for volume %s", volumeID)
 	return svc.Spec.ClusterIP, podIP, nil
+}
+
+func (m *Manager) ensureService(ctx context.Context, volumeID string, protocol Protocol) (*corev1.Service, error) {
+	name := m.GetServiceName(volumeID)
+	services := m.k8sClient.CoreV1().Services(m.namespace)
+	service, err := services.Create(ctx, m.buildService(name, volumeID, protocol), metav1.CreateOptions{})
+	if errors.IsAlreadyExists(err) {
+		service, err = services.Get(ctx, name, metav1.GetOptions{})
+	}
+	if err != nil {
+		return nil, fmt.Errorf("ensure volume Service: %w", err)
+	}
+	return service, nil
 }
 
 // rollbackDeployment deletes the Service, Deployment, and Secret created for a volume.
@@ -218,6 +226,23 @@ func (m *Manager) DeleteZerofsDeployment(ctx context.Context, volumeID string) e
 	serviceName := m.GetServiceName(volumeID)
 	secretName := m.GetSecretName(volumeID)
 
+	deployment, err := m.k8sClient.AppsV1().Deployments(m.namespace).Get(ctx, deploymentName, metav1.GetOptions{})
+	if err != nil && !errors.IsNotFound(err) {
+		return err
+	}
+	if deployment != nil && deployment.Labels[sharedConfigLabel] == sharedConfigMode {
+		return m.deleteSharedDeployment(ctx, volumeID)
+	}
+	if errors.IsNotFound(err) {
+		_, keyErr := m.k8sClient.CoreV1().Secrets(m.namespace).Get(ctx, m.GetEncryptionSecretName(volumeID), metav1.GetOptions{})
+		if keyErr == nil {
+			return fmt.Errorf("shared volume %s still has an encryption Secret but its Deployment is missing", volumeID)
+		}
+		if !errors.IsNotFound(keyErr) {
+			return keyErr
+		}
+	}
+
 	// Scale the Deployment to 0 replicas first so that the ZeroFS server pod
 	// gets a graceful shutdown window.  Active NFS/9P clients will see their
 	// connections closed cleanly rather than the pod disappearing mid-request.
@@ -246,7 +271,7 @@ func (m *Manager) DeleteZerofsDeployment(ctx context.Context, volumeID string) e
 		klog.Warningf("Failed to delete S3 data for volume %s: %v", volumeID, err)
 	}
 
-	err := m.k8sClient.CoreV1().Services(m.namespace).Delete(ctx, serviceName, metav1.DeleteOptions{})
+	err = m.k8sClient.CoreV1().Services(m.namespace).Delete(ctx, serviceName, metav1.DeleteOptions{})
 	if err != nil && !errors.IsNotFound(err) {
 		return fmt.Errorf("failed to delete service: %w", err)
 	}
@@ -262,6 +287,53 @@ func (m *Manager) DeleteZerofsDeployment(ctx context.Context, volumeID string) e
 	}
 
 	klog.V(4).Infof("Successfully deleted ZeroFS deployment for volume %s", volumeID)
+	return nil
+}
+
+func (m *Manager) deleteSharedDeployment(ctx context.Context, volumeID string) error {
+	deployments := m.k8sClient.AppsV1().Deployments(m.namespace)
+	name := m.GetDeploymentName(volumeID)
+	err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+		deployment, err := deployments.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return err
+		}
+		if deployment.Annotations[annotationDeleting] != "" && ptr.Deref(deployment.Spec.Replicas, 1) == 0 {
+			return nil
+		}
+		deployment.Annotations[annotationDeleting] = "true"
+		deployment.Spec.Replicas = ptr.To(int32(0))
+		_, err = deployments.Update(ctx, deployment, metav1.UpdateOptions{})
+		return err
+	})
+	if errors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	err = wait.PollUntilContextTimeout(ctx, time.Second, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		deployment, err := deployments.Get(ctx, name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		return m.sharedServerStopped(ctx, deployment)
+	})
+	if err != nil {
+		return fmt.Errorf("wait for ZeroFS server to stop before deleting data: %w", err)
+	}
+	if err := m.deleteS3Data(ctx, volumeID); err != nil {
+		return fmt.Errorf("delete shared volume data: %w", err)
+	}
+	if err := m.k8sClient.CoreV1().Services(m.namespace).Delete(ctx, m.GetServiceName(volumeID), metav1.DeleteOptions{}); err != nil && !errors.IsNotFound(err) {
+		return err
+	}
+	if err := m.k8sClient.CoreV1().Secrets(m.namespace).Delete(ctx, m.GetEncryptionSecretName(volumeID), metav1.DeleteOptions{}); err != nil && !errors.IsNotFound(err) {
+		return err
+	}
+	if err := deployments.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !errors.IsNotFound(err) {
+		return err
+	}
 	return nil
 }
 
@@ -330,6 +402,10 @@ func (m *Manager) deleteS3Data(ctx context.Context, volumeID string) error {
 	}
 
 	annotations := deployment.Annotations
+	shared := deployment.Labels[sharedConfigLabel] == sharedConfigMode
+	if shared && (annotations[AnnotationStorageURL] == "" || annotations[AnnotationAWSSecretName] == "") {
+		return fmt.Errorf("shared volume %s is missing S3 cleanup metadata", volumeID)
+	}
 	if annotations == nil {
 		klog.V(4).Infof("No annotations on deployment for volume %s; skipping S3 deletion", volumeID)
 		return nil
@@ -345,11 +421,15 @@ func (m *Manager) deleteS3Data(ctx context.Context, volumeID string) error {
 	if err != nil {
 		return fmt.Errorf("cannot parse storage URL %q: %w", storageURL, err)
 	}
+	if shared && strings.Trim(loc.Prefix, "/") == "" {
+		return fmt.Errorf("shared volume %s has no S3 deletion prefix", volumeID)
+	}
 
 	// Reconstruct S3 client config from annotations stored at CreateVolume time.
 	s3Cfg := S3ClientConfig{
 		Endpoint:  annotations[AnnotationAWSEndpoint],
 		AllowHTTP: annotations[AnnotationAWSAllowHTTP] != "false",
+		Region:    annotations[annotationAWSRegion],
 	}
 
 	// Fetch credentials from the referenced K8s Secret if one was recorded.
@@ -364,6 +444,9 @@ func (m *Manager) deleteS3Data(ctx context.Context, volumeID string) error {
 		}
 		accessKey, secretKey, err := m.getAWSCredentialsFromSecret(ctx, secretName, accessKeyIDKey, secretAccessKeyKey)
 		if err != nil {
+			if shared {
+				return err
+			}
 			klog.Warningf("Failed to fetch AWS credentials from secret %s for volume %s deletion: %v", secretName, volumeID, err)
 		} else {
 			s3Cfg.AccessKeyID = accessKey

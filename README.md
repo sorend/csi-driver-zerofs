@@ -119,6 +119,89 @@ network. The address fix does not change workload/server placement.
 
 Credentials must come from a Secret (raw keys in parameters are ignored).
 
+### Shared S3 credentials and per-volume encryption
+
+For an installation that uses one S3 credential pair, enable shared mode by
+adding these arguments to the `zerofs-plugin` container in the
+`zerofs-csi-controller` Deployment:
+
+```yaml
+- --s3-secret-name=zerofs-aws-credentials
+- --s3-endpoint=http://rustfs.zerofs-csi.svc.cluster.local:9000
+- --s3-region=us-east-1
+- --s3-allow-http
+```
+
+Use an HTTPS endpoint and omit `--s3-allow-http` for production TLS. The named
+Secret must be in the controller namespace and contain `awsAccessKeyID` and
+`awsSecretAccessKey`. For example:
+
+```yaml
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: zerofs-shared
+provisioner: zerofs.csi.sorend.github.com
+parameters:
+  storageUrl: s3://zerofs-data
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+allowVolumeExpansion: true
+mountOptions: [nolock, vers=3, tcp, port=2049, mountport=2049]
+```
+
+For 9P, copy the existing 9P StorageClass with a new name, keep its mount
+options and `WaitForFirstConsumer` binding, and remove its `aws*` parameters.
+Shared mode ignores PVC configuration overrides and rejects
+per-class credentials, endpoint, passwords, cache settings, and TOML overlays.
+`env.RUST_LOG` remains available.
+
+The controller creates the immutable `zerofs-s3-config-v1` ConfigMap. Each
+server mounts it and reads Secret-backed environment variables on startup.
+New volumes get independent, immutable `zerofs-key-*` Secrets. Keep the
+encryption Secrets backed up with their S3 data, including for retained PVs;
+losing the password makes the matching `zerofs.key` unusable. Do not edit the
+password Secret to rotate S3 credentials.
+
+**Rotate S3 credentials:** create a new pair with access to the same bucket and
+prefixes. Update both keys in the shared Secret in a single API update. The
+controller checks access to each volume's wrapped key and replaces the servers
+one at a time. A Deployment shows
+`zerofs.csi.sorend.github.com/s3-credential-rollout` while being replaced;
+`zerofs.csi.sorend.github.com/s3-credential-ready` records the last completed
+revision. Inspect controller logs if the rollout stalls. Keep the previous pair
+valid until every affected server is ready and workloads can read and write.
+Restore the previous pair in the shared Secret if necessary. A separate Pod
+restart also reads the current Secret, so publish only a complete pair. Use a
+maintenance window: NFS I/O can be interrupted, and 9P consumers must unmount
+and remount after their server is replaced. Keep the Secret name stable after
+provisioning.
+
+**Existing volumes:** enabling shared mode does not rewrite existing servers.
+The simplest migration, and the one that gives existing data a new generated
+password, is to provision a new shared-mode PVC and copy the data while keeping
+the original intact. For an in-place configuration migration, first verify
+that the shared S3 endpoint and credentials can reach the same objects and
+that the existing server image and storage format support the template. Stop
+all consumers, scale the old server to zero, and wait for its Pod to exit. Save
+its current configuration securely for rollback. Copy its **effective
+encryption password** into an immutable `zerofs-key-<volume-id>` Secret in the
+controller namespace under `encryptionPassword`, with the full volume ID in
+the `zerofs.csi.sorend.github.com/volume-id` annotation. For a usual
+`pvc-<uuid>` volume, the Secret name is `zerofs-key-pvc-<uuid>`.
+
+While the server is stopped, update the existing Deployment to use the
+ConfigMap mount and environment variables described in
+[`pkg/zerofs/shared.go`](pkg/zerofs/shared.go). Preserve its selector, node
+placement, protocol, effective S3 URL, and Service. Update the Deployment's
+`aws-secret-name`, `aws-access-key-id-key`, `aws-secret-access-key-key`,
+`aws-endpoint`, `aws-allow-http`, and `aws-region` annotations (under
+`zerofs.csi.sorend.github.com/`) to match the shared settings. Set the Deployment
+label `zerofs.csi.sorend.github.com/config-mode=shared` and use the `Recreate`
+strategy. Start the server and verify a fresh mount and persisted data before
+removing the legacy config Secret. If a volume depends on incompatible image,
+cache, or TOML settings, leave it in legacy mode or migrate by copying data.
+
 ### Config overlays and environment
 
 Parameters with a `zerofs.` prefix are overlaid on the generated `zerofs.toml`
