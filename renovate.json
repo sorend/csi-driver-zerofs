@@ -10,7 +10,7 @@
   ],
   "prConcurrentLimit": 5,
   "prHourlyLimit": 2,
-  "recreateClosed": true,
+  "recreateWhen": "always",
   "rebaseWhen": "behind-base-branch",
   "rangeStrategy": "bump",
   "customManagers": [
@@ -54,22 +54,22 @@
     },
     {
       "description": "Group the Kubernetes libraries so they stay on a compatible minor",
-      "matchPackagePatterns": [
-        "^k8s\\.io/"
-      ],
-      "groupName": "kubernetes libraries"
+      "groupName": "kubernetes libraries",
+      "matchPackageNames": [
+        "/^k8s\\.io//"
+      ]
     },
     {
       "description": "Keep the GitHub Actions toolchain in sync",
-      "matchPackagePatterns": [
-        "^actions/",
-        "^docker/",
-        "^goreleaser/",
-        "^helm/",
-        "^kubernetes-sigs/",
-        "^renovatebot/"
-      ],
-      "groupName": "github actions"
+      "groupName": "github actions",
+      "matchPackageNames": [
+        "/^actions//",
+        "/^docker//",
+        "/^goreleaser//",
+        "/^helm//",
+        "/^kubernetes-sigs//",
+        "/^renovatebot//"
+      ]
     },
     {
       "description": "Bump the Go version in CI and Dockerfiles together with go.mod",
