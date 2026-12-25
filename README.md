@@ -103,7 +103,33 @@ A Service lets **new mounts** reach a replacement server. It does not repair an
 already-open 9P TCP session or restore its server-side file handles: a broken
 mount may still need all consumers stopped and the volume unstaged/remounted.
 Same-node TCP traffic stays on the node; cross-node traffic uses the cluster
-network. The address fix does not change workload/server placement.
+network.
+
+### 9P failover when a node is out of service
+
+A 9P server starts on the first consumer's node. After node loss, the CSI
+controller can move the server to the node assigned to the replacement consumer,
+even while that consumer is still waiting for its mount. The Service and PV do
+not change. This requires a Service-backed 9P PV and Kubernetes support for
+[non-graceful node shutdown](https://kubernetes.io/docs/concepts/cluster-administration/node-shutdown/#non-graceful-node-shutdown).
+
+**Fence the old node first**: power it off and prevent it from restarting, or
+have infrastructure automation verify equivalent isolation. Only then mark it
+out of service. `NotReady` alone is not enough: a partitioned node might still be
+writing to S3. The taint is an assertion that the node is fenced, not the fence
+itself. It affects all workloads on that node, not just ZeroFS.
+
+```bash
+kubectl taint node <fenced-node> node.kubernetes.io/out-of-service=nodeshutdown:NoExecute
+```
+
+Kubernetes cleans up the old consumer and terminating server Pods. The driver
+waits for one eligible destination node and for the old server to drain before
+starting a replacement. No per-PVC command is needed. Keep the node fenced and
+marked out of service until recovery completes; removing the signal during a
+drain pauses recovery. If no replacement consumer is scheduled, or consumers
+are assigned to different nodes, the driver does not start a replacement.
+Existing broken 9P sessions still need a fresh mount.
 
 ## StorageClass Parameters
 
@@ -237,6 +263,7 @@ make test         # unit tests
 make sanity-test  # csi-sanity suite against the driver in a kind cluster
 make e2e-test     # Kubernetes external storage e2e suite in a kind cluster
 make integration-test # PVC lifecycle suite in a prepared kind-zerofs-integration cluster
+make ninep-failover-test # destructive 9P failover test in that throwaway cluster
 ```
 
 `make sanity-test` creates a throwaway kind cluster, deploys the driver with a
@@ -253,6 +280,12 @@ config. See [test/e2e/README.md](test/e2e/README.md) for details.
 stops and fully unstages the consumer, replaces the server with a different Pod
 IP, and verifies a fresh mount, persisted data and new writes without editing
 the original PV's stale `podIP`.
+
+For `make ninep-failover-test`, use the same setup with
+`test/e2e/kind-config.yaml` for multiple workers and deploy the driver image
+built from this branch. Keep the CSI controller and RustFS off
+`zerofs-integration-worker`, which the test stops and taints. The host kernel
+must support 9P over TCP.
 
 To check an existing **test pod** with Python 3 and a volume mounted at `/data`:
 

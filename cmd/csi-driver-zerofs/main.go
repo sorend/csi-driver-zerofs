@@ -107,6 +107,7 @@ var controllerCmd = &cobra.Command{
 			}
 			go manager.RunSharedRollouts(ctx)
 		}
+		go manager.RunNinepFailover(ctx, driverName)
 
 		go func() {
 			sigCh := make(chan os.Signal, 1)
