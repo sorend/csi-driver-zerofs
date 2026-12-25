@@ -32,6 +32,7 @@ func init() {
 	rootCmd.AddCommand(nodeCmd)
 	rootCmd.AddCommand(serverCmd)
 	rootCmd.AddCommand(sanityCmd)
+	rootCmd.AddCommand(newRelocateNinepCommand())
 
 	controllerCmd.Flags().StringVar(&driverName, "driver-name", driver.DriverName, "name of the CSI driver")
 	controllerCmd.Flags().StringVar(&endpoint, "endpoint", "unix:///csi/csi.sock", "CSI endpoint")

@@ -146,7 +146,8 @@ func (m *Manager) reconcileSharedCredentials(ctx context.Context) error {
 	for i := range list.Items {
 		deployment := &list.Items[i]
 		if deployment.Annotations[AnnotationAWSSecretName] != m.sharedS3.SecretName ||
-			deployment.DeletionTimestamp != nil || deployment.Annotations[annotationDeleting] != "" {
+			deployment.DeletionTimestamp != nil || deployment.Annotations[annotationDeleting] != "" ||
+			deployment.Annotations[annotationRelocationTarget] != "" {
 			continue
 		}
 		if deployment.Annotations[annotationCredentialPending] != "" {

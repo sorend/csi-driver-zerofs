@@ -103,7 +103,41 @@ A Service lets **new mounts** reach a replacement server. It does not repair an
 already-open 9P TCP session or restore its server-side file handles: a broken
 mount may still need all consumers stopped and the volume unstaged/remounted.
 Same-node TCP traffic stays on the node; cross-node traffic uses the cluster
-network. The address fix does not change workload/server placement.
+network.
+
+### Recover a 9P volume after node loss
+
+The server is initially pinned to the first consumer's node. Kubernetes does
+not move it on node loss. Use `relocate-ninep` with the CSI volume handle
+(`spec.csi.volumeHandle` on the PV), not the PVC name. This works with existing
+Service-backed 9P volumes in both legacy and shared S3 configuration modes.
+
+1. **Fence the source first.** For example, power it off and prevent it from
+   restarting. Confirm that the old ZeroFS process cannot write to S3 and that
+   no old consumer on any node can resume writes. Stop other consumers and
+   keep the source fenced while recovery is in progress. `NotReady`, an empty
+   Service, or force-deleting a Pod is **not** fencing; a partitioned node can
+   still be running. Do not recover concurrently with deletion of the PVC.
+2. From an admin machine, build the binary with `make build` or use a release
+   binary with the command. Run it against the affected cluster:
+
+   ```bash
+   bin/csi-driver-zerofs relocate-ninep <volume-handle> \
+     --context <cluster-context> --namespace zerofs-csi \
+     --source-node <fenced-node> --target-node <ready-node> \
+     --confirm-source-fenced
+   ```
+
+   The caller needs to read Nodes and Services, read/update the Deployment,
+   list ReplicaSets and Pods, and delete the fenced server's Pods. The command
+   scales down the old server, removes its stuck Pod objects, then repins one
+   replica to the target. It does not change the Service, PV, or S3 prefix.
+   If interrupted, retry with the **same** source and target after checking
+   that fencing still holds. Do not manually scale an interrupted relocation
+   back up. Finish any in-progress shared credential rollout before relocating.
+3. Wait for the ZeroFS Deployment to become ready, then mount the PVC from a
+   fresh consumer on one healthy node. Existing 9P mounts do not reconnect
+   transparently. Writes not made durable before the failure may be lost.
 
 ## StorageClass Parameters
 
@@ -237,6 +271,7 @@ make test         # unit tests
 make sanity-test  # csi-sanity suite against the driver in a kind cluster
 make e2e-test     # Kubernetes external storage e2e suite in a kind cluster
 make integration-test # PVC lifecycle suite in a prepared kind-zerofs-integration cluster
+make ninep-relocation-test # opt-in destructive regression in that throwaway cluster
 ```
 
 `make sanity-test` creates a throwaway kind cluster, deploys the driver with a
@@ -253,6 +288,13 @@ config. See [test/e2e/README.md](test/e2e/README.md) for details.
 stops and fully unstages the consumer, replaces the server with a different Pod
 IP, and verifies a fresh mount, persisted data and new writes without editing
 the original PV's stale `podIP`.
+
+For `make ninep-relocation-test`, prepare `kind-zerofs-integration` as in
+[`test/integration-test.bats`](test/integration-test.bats), but create it with
+`test/e2e/kind-config.yaml` for multiple workers. Keep the CSI controller and
+RustFS off `zerofs-integration-worker`, which the test stops to fence the source.
+The host kernel must support 9P over TCP. Never run this test in a cluster you
+need to keep running.
 
 To check an existing **test pod** with Python 3 and a volume mounted at `/data`:
 
